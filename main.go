@@ -11,10 +11,6 @@ import (
 	"time"
 )
 
-// ============================================================================
-// Raft Core Types & Persistent Storage
-// ============================================================================
-
 type Role int
 
 const (
@@ -50,14 +46,12 @@ func (c Command) String() string {
 	return fmt.Sprintf("%s(%s=%s)", c.Op, c.Key, c.Value)
 }
 
-// LogEntry is a single entry in the Raft replicated log.
 type LogEntry struct {
 	Index   int
 	Term    int
 	Command Command
 }
 
-// ApplyMsg delivers committed commands or installed snapshots to the state machine.
 type ApplyMsg struct {
 	CommandValid bool
 	Command      Command
@@ -70,7 +64,6 @@ type ApplyMsg struct {
 	SnapshotIndex int
 }
 
-// PersistentState is serialized to durable storage on every term/vote/log change.
 type PersistentState struct {
 	CurrentTerm       int
 	VotedFor          int
@@ -138,9 +131,17 @@ func cloneBytes(b []byte) []byte {
 	return out
 }
 
-// ============================================================================
-// Raft RPC Messages
-// ============================================================================
+type PreVoteArgs struct {
+	NextTerm     int
+	CandidateID  int
+	LastLogIndex int
+	LastLogTerm  int
+}
+
+type PreVoteReply struct {
+	Term        int
+	VoteGranted bool
+}
 
 type RequestVoteArgs struct {
 	Term         int
@@ -166,7 +167,7 @@ type AppendEntriesArgs struct {
 type AppendEntriesReply struct {
 	Term          int
 	Success       bool
-	ConflictTerm  int // Term of conflicting entry, or -1 if follower log too short / compacted
+	ConflictTerm  int // Term of conflicting entry, or -1 if follower log is too short or compacted
 	ConflictIndex int // First index of ConflictTerm, or next expected index
 }
 
@@ -182,11 +183,8 @@ type InstallSnapshotReply struct {
 	Term int
 }
 
-// ============================================================================
-// Simulated Unreliable Network Layer
-// ============================================================================
-
 type NetworkStats struct {
+	PreVoteSent         int64
 	RequestVoteSent     int64
 	AppendEntriesSent   int64
 	InstallSnapshotSent int64
@@ -311,6 +309,7 @@ func (n *SimNetwork) ReconnectNode(id int) {
 
 func (n *SimNetwork) Stats() NetworkStats {
 	return NetworkStats{
+		PreVoteSent:         atomic.LoadInt64(&n.stats.PreVoteSent),
 		RequestVoteSent:     atomic.LoadInt64(&n.stats.RequestVoteSent),
 		AppendEntriesSent:   atomic.LoadInt64(&n.stats.AppendEntriesSent),
 		InstallSnapshotSent: atomic.LoadInt64(&n.stats.InstallSnapshotSent),
@@ -356,6 +355,41 @@ func (n *SimNetwork) canTransmit(from, to int) (*Raft, bool) {
 		return nil, false
 	}
 	return target, true
+}
+
+func (n *SimNetwork) CallPreVote(from, to int, args *PreVoteArgs, reply *PreVoteReply) bool {
+	atomic.AddInt64(&n.stats.PreVoteSent, 1)
+	if n.shouldDrop() {
+		atomic.AddInt64(&n.stats.Dropped, 1)
+		time.Sleep(n.randomDelay())
+		return false
+	}
+	time.Sleep(n.randomDelay())
+	target, ok := n.canTransmit(from, to)
+	if !ok {
+		atomic.AddInt64(&n.stats.Dropped, 1)
+		return false
+	}
+	argsCopy := *args
+	var replyCopy PreVoteReply
+	target.PreVote(&argsCopy, &replyCopy)
+
+	time.Sleep(n.randomDelay())
+	if n.shouldDrop() {
+		atomic.AddInt64(&n.stats.Dropped, 1)
+		return false
+	}
+	n.mu.RLock()
+	revOK := n.connected[to][from]
+	sender, senderOK := n.nodes[from]
+	n.mu.RUnlock()
+	if !revOK || !senderOK || sender.Killed() {
+		atomic.AddInt64(&n.stats.Dropped, 1)
+		return false
+	}
+	*reply = replyCopy
+	atomic.AddInt64(&n.stats.Delivered, 1)
+	return true
 }
 
 func (n *SimNetwork) CallRequestVote(from, to int, args *RequestVoteArgs, reply *RequestVoteReply) bool {
@@ -470,12 +504,9 @@ func (n *SimNetwork) CallInstallSnapshot(from, to int, args *InstallSnapshotArgs
 	return true
 }
 
-// ============================================================================
-// Raft Consensus Node Implementation
-// ============================================================================
-
 const (
 	heartbeatInterval  = 35 * time.Millisecond
+	leaderLeaseTimeout = 110 * time.Millisecond
 	electionTimeoutMin = 140 * time.Millisecond
 	electionTimeoutMax = 280 * time.Millisecond
 )
@@ -496,23 +527,25 @@ type Raft struct {
 	log               []LogEntry // log[0] is dummy entry at (lastIncludedIndex, lastIncludedTerm)
 
 	// Volatile state on all servers
-	role             Role
-	leaderID         int
-	commitIndex      int
-	lastApplied      int
-	electionDeadline time.Time
+	role              Role
+	leaderID          int
+	commitIndex       int
+	lastApplied       int
+	electionDeadline  time.Time
+	lastLeaderContact time.Time
 
 	// Volatile state on leaders (reinitialized after election)
 	nextIndex  []int
 	matchIndex []int
 
-	// Pending snapshot to deliver in-order via applier goroutine
+	// Pending snapshot to deliver in order via applier goroutine
 	pendingSnapshot  []byte
 	pendingSnapIndex int
 	pendingSnapTerm  int
 
 	applyCh   chan ApplyMsg
 	applyCond *sync.Cond
+	readCond  *sync.Cond
 	rng       *rand.Rand
 	wg        sync.WaitGroup
 }
@@ -533,8 +566,8 @@ func MakeRaft(me int, peers []int, net *SimNetwork, persister *Persister, applyC
 		rng:        rand.New(rand.NewSource(seed)),
 	}
 	rf.applyCond = sync.NewCond(&rf.mu)
+	rf.readCond = sync.NewCond(&rf.mu)
 
-	// Restore durable state if restarting from a crash.
 	rf.readPersist(persister.ReadRaftState())
 	if rf.lastIncludedIndex > 0 {
 		snap := persister.ReadSnapshot()
@@ -637,16 +670,15 @@ func (rf *Raft) becomeFollowerLocked(term int) {
 	rf.votedFor = -1
 	rf.leaderID = -1
 	rf.persistLocked()
+	rf.readCond.Broadcast()
 }
 
-// GetState returns the node's current term and whether it believes it is the leader.
 func (rf *Raft) GetState() (int, bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	return rf.currentTerm, rf.role == Leader
 }
 
-// GetLogCopy returns a snapshot of the node's current in-memory log (for invariant checking).
 func (rf *Raft) GetLogCopy() (int, []LogEntry) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
@@ -675,12 +707,125 @@ func (rf *Raft) Start(cmd Command) (index int, term int, isLeader bool) {
 	rf.persistLocked()
 	rf.mu.Unlock()
 
-	// Trigger immediate replication round to minimize commit latency.
 	go rf.broadcastAppendEntries(term)
 	return index, term, true
 }
 
-// Snapshot compacts the log up through index and saves the state machine snapshot.
+// ReadIndex confirms leadership via a quorum heartbeat round without appending a log entry,
+// then waits until lastApplied >= readIndex before returning a linearizable read barrier.
+func (rf *Raft) ReadIndex(timeout time.Duration) (int, bool) {
+	deadline := time.Now().Add(timeout)
+
+	rf.mu.Lock()
+	if rf.Killed() || rf.role != Leader {
+		rf.mu.Unlock()
+		return 0, false
+	}
+	term := rf.currentTerm
+	readIdx := rf.commitIndex
+	peers := append([]int(nil), rf.peers...)
+	majority := len(peers)/2 + 1
+
+	type hbReq struct {
+		peer int
+		args AppendEntriesArgs
+	}
+	reqs := make([]hbReq, 0, len(peers)-1)
+	base := rf.baseIndexLocked()
+	lastIdx := rf.lastLogIndexLocked()
+	for _, peer := range peers {
+		if peer == rf.me {
+			continue
+		}
+		prevIdx := rf.nextIndex[peer] - 1
+		if prevIdx > lastIdx {
+			prevIdx = lastIdx
+		}
+		if prevIdx < base {
+			prevIdx = base
+		}
+		reqs = append(reqs, hbReq{
+			peer: peer,
+			args: AppendEntriesArgs{
+				Term:         term,
+				LeaderID:     rf.me,
+				PrevLogIndex: prevIdx,
+				PrevLogTerm:  rf.logTermLocked(prevIdx),
+				Entries:      nil,
+				LeaderCommit: rf.commitIndex,
+			},
+		})
+	}
+	rf.mu.Unlock()
+
+	ackCh := make(chan bool, len(reqs))
+	for _, req := range reqs {
+		go func(r hbReq) {
+			var reply AppendEntriesReply
+			if !rf.net.CallAppendEntries(rf.me, r.peer, &r.args, &reply) {
+				ackCh <- false
+				return
+			}
+			rf.mu.Lock()
+			if !rf.Killed() && reply.Term > rf.currentTerm {
+				rf.becomeFollowerLocked(reply.Term)
+				rf.mu.Unlock()
+				ackCh <- false
+				return
+			}
+			ok := !rf.Killed() && rf.role == Leader && rf.currentTerm == term && reply.Term <= term
+			rf.mu.Unlock()
+			ackCh <- ok
+		}(req)
+	}
+
+	acks := 1
+	responses := 0
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return 0, false
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+
+	for acks < majority && responses < len(reqs) {
+		select {
+		case ok := <-ackCh:
+			responses++
+			if ok {
+				acks++
+			}
+		case <-timer.C:
+			return 0, false
+		}
+	}
+	if acks < majority {
+		return 0, false
+	}
+
+	rem = time.Until(deadline)
+	if rem <= 0 {
+		rem = time.Millisecond
+	}
+	wakeup := time.AfterFunc(rem, func() {
+		rf.mu.Lock()
+		rf.readCond.Broadcast()
+		rf.mu.Unlock()
+	})
+	defer wakeup.Stop()
+
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	for !rf.Killed() && rf.role == Leader && rf.currentTerm == term && rf.lastApplied < readIdx && time.Now().Before(deadline) {
+		rf.readCond.Wait()
+	}
+	if rf.Killed() || rf.role != Leader || rf.currentTerm != term || rf.lastApplied < readIdx {
+		return 0, false
+	}
+	return readIdx, true
+}
+
+// Snapshot compacts the log up through index and persists the state machine snapshot.
 func (rf *Raft) Snapshot(index int, snapshot []byte) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
@@ -708,6 +853,7 @@ func (rf *Raft) Kill() {
 	rf.net.Unregister(rf.me)
 	rf.mu.Lock()
 	rf.applyCond.Broadcast()
+	rf.readCond.Broadcast()
 	rf.mu.Unlock()
 	rf.wg.Wait()
 }
@@ -716,9 +862,33 @@ func (rf *Raft) Killed() bool {
 	return atomic.LoadInt32(&rf.dead) == 1
 }
 
-// ============================================================================
-// RPC Handlers
-// ============================================================================
+// PreVote implements Ongaro PhD §9.6 without mutating persistent term or vote state.
+func (rf *Raft) PreVote(args *PreVoteArgs, reply *PreVoteReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	if rf.Killed() {
+		reply.Term = rf.currentTerm
+		reply.VoteGranted = false
+		return
+	}
+
+	reply.Term = rf.currentTerm
+
+	if rf.role == Leader || (!rf.lastLeaderContact.IsZero() && time.Since(rf.lastLeaderContact) < leaderLeaseTimeout) {
+		reply.VoteGranted = false
+		return
+	}
+	if args.NextTerm < rf.currentTerm {
+		reply.VoteGranted = false
+		return
+	}
+
+	lastIdx := rf.lastLogIndexLocked()
+	lastTerm := rf.lastLogTermLocked()
+	upToDate := args.LastLogTerm > lastTerm || (args.LastLogTerm == lastTerm && args.LastLogIndex >= lastIdx)
+	reply.VoteGranted = upToDate
+}
 
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	rf.mu.Lock()
@@ -775,24 +945,23 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		rf.becomeFollowerLocked(args.Term)
 	} else if rf.role != Follower {
 		rf.role = Follower
+		rf.readCond.Broadcast()
 	}
 	rf.leaderID = args.LeaderID
+	rf.lastLeaderContact = time.Now()
 	rf.resetElectionTimerLocked()
 	reply.Term = rf.currentTerm
 
 	base := rf.baseIndexLocked()
 	last := rf.lastLogIndexLocked()
 
-	// Case 1: PrevLogIndex is behind our compacted snapshot base.
 	if args.PrevLogIndex < base {
-		// Tell leader to advance nextIndex past our snapshot boundary.
 		reply.Success = false
 		reply.ConflictTerm = -1
 		reply.ConflictIndex = base + 1
 		return
 	}
 
-	// Case 2: Follower log is shorter than PrevLogIndex.
 	if args.PrevLogIndex > last {
 		reply.Success = false
 		reply.ConflictTerm = -1
@@ -800,7 +969,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		return
 	}
 
-	// Case 3: Term mismatch at PrevLogIndex -> fast conflict backtracking.
+	// Fast conflict backtracking on term mismatch at PrevLogIndex.
 	if rf.logTermLocked(args.PrevLogIndex) != args.PrevLogTerm {
 		conflictTerm := rf.logTermLocked(args.PrevLogIndex)
 		conflictIdx := args.PrevLogIndex
@@ -813,7 +982,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		return
 	}
 
-	// Case 4: Prefix matches. Reconcile entries without truncating valid suffixes from delayed RPCs.
+	// Reconcile entries without truncating valid suffixes from delayed RPCs.
 	modified := false
 	for i, entry := range args.Entries {
 		idx := args.PrevLogIndex + 1 + i
@@ -834,7 +1003,6 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		rf.persistLocked()
 	}
 
-	// Advance commitIndex up to the last verified entry in this RPC.
 	if args.LeaderCommit > rf.commitIndex {
 		lastNewEntry := args.PrevLogIndex + len(args.Entries)
 		newCommit := args.LeaderCommit
@@ -868,17 +1036,17 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 		rf.becomeFollowerLocked(args.Term)
 	} else if rf.role != Follower {
 		rf.role = Follower
+		rf.readCond.Broadcast()
 	}
 	rf.leaderID = args.LeaderID
+	rf.lastLeaderContact = time.Now()
 	rf.resetElectionTimerLocked()
 	reply.Term = rf.currentTerm
 
-	// Ignore outdated or already-committed snapshots.
 	if args.LastIncludedIndex <= rf.baseIndexLocked() || args.LastIncludedIndex <= rf.commitIndex {
 		return
 	}
 
-	// Retain matching suffix if present; otherwise discard log.
 	if args.LastIncludedIndex <= rf.lastLogIndexLocked() && rf.logTermLocked(args.LastIncludedIndex) == args.LastIncludedTerm {
 		suffixStart := args.LastIncludedIndex - rf.baseIndexLocked() + 1
 		newLog := make([]LogEntry, 1, 1+len(rf.log)-suffixStart)
@@ -902,10 +1070,6 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	rf.applyCond.Signal()
 }
 
-// ============================================================================
-// Election, Replication & Applier Background Loops
-// ============================================================================
-
 func (rf *Raft) ticker() {
 	defer rf.wg.Done()
 	for !rf.Killed() {
@@ -917,9 +1081,54 @@ func (rf *Raft) ticker() {
 			return
 		}
 		if rf.role != Leader && time.Now().After(rf.electionDeadline) {
-			rf.startElectionLocked()
+			rf.startPreVoteLocked()
 		}
 		rf.mu.Unlock()
+	}
+}
+
+// startPreVoteLocked probes peers at nextTerm = currentTerm + 1 without mutating currentTerm.
+func (rf *Raft) startPreVoteLocked() {
+	rf.role = Follower
+	rf.resetElectionTimerLocked()
+
+	baseTerm := rf.currentTerm
+	nextTerm := baseTerm + 1
+	lastIdx := rf.lastLogIndexLocked()
+	lastTerm := rf.lastLogTermLocked()
+	peers := append([]int(nil), rf.peers...)
+
+	var preVotes int32 = 1
+	majority := int32(len(peers)/2 + 1)
+
+	for _, peer := range peers {
+		if peer == rf.me {
+			continue
+		}
+		go func(peerID int) {
+			args := PreVoteArgs{
+				NextTerm:     nextTerm,
+				CandidateID:  rf.me,
+				LastLogIndex: lastIdx,
+				LastLogTerm:  lastTerm,
+			}
+			var reply PreVoteReply
+			if !rf.net.CallPreVote(rf.me, peerID, &args, &reply) {
+				return
+			}
+
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+
+			if rf.Killed() || rf.role != Follower || rf.currentTerm != baseTerm {
+				return
+			}
+			if reply.VoteGranted {
+				if atomic.AddInt32(&preVotes, 1) == majority {
+					rf.startElectionLocked()
+				}
+			}
+		}(peer)
 	}
 }
 
@@ -980,6 +1189,7 @@ func (rf *Raft) startElectionLocked() {
 func (rf *Raft) becomeLeaderLocked() {
 	rf.role = Leader
 	rf.leaderID = rf.me
+	rf.lastLeaderContact = time.Now()
 	lastIdx := rf.lastLogIndexLocked()
 	for i := range rf.peers {
 		rf.nextIndex[i] = lastIdx + 1
@@ -992,7 +1202,6 @@ func (rf *Raft) becomeLeaderLocked() {
 		rf.net.onBecomeLead(term, rf.me)
 	}
 
-	// Start leader heartbeat loop for this term.
 	rf.wg.Add(1)
 	go rf.heartbeatLoop(term)
 }
@@ -1039,7 +1248,7 @@ func (rf *Raft) replicateToPeer(peer int, term int) {
 	base := rf.baseIndexLocked()
 	nextIdx := rf.nextIndex[peer]
 
-	// If peer needs entries already compacted away, send InstallSnapshot.
+	// Fall back to InstallSnapshot when peer needs entries already compacted away.
 	if nextIdx <= base {
 		snapArgs := InstallSnapshotArgs{
 			Term:              rf.currentTerm,
@@ -1144,8 +1353,7 @@ func (rf *Raft) replicateToPeer(peer int, term int) {
 	}
 }
 
-// advanceCommitIndexLocked enforces Raft's Figure 8 current-term commit safety rule:
-// a leader only directly commits entries from its own currentTerm.
+// advanceCommitIndexLocked enforces Raft's Figure 8 current-term commit safety rule.
 func (rf *Raft) advanceCommitIndexLocked() {
 	nPeers := len(rf.peers)
 	majority := nPeers/2 + 1
@@ -1184,7 +1392,6 @@ func (rf *Raft) applier() {
 			return
 		}
 
-		// Deliver any pending snapshot before log entries.
 		if rf.pendingSnapshot != nil {
 			msg := ApplyMsg{
 				SnapshotValid: true,
@@ -1195,6 +1402,7 @@ func (rf *Raft) applier() {
 			rf.pendingSnapshot = nil
 			if rf.lastApplied < msg.SnapshotIndex {
 				rf.lastApplied = msg.SnapshotIndex
+				rf.readCond.Broadcast()
 			}
 			rf.mu.Unlock()
 
@@ -1202,7 +1410,6 @@ func (rf *Raft) applier() {
 			continue
 		}
 
-		// Batch all committed entries up to commitIndex while holding lock once.
 		base := rf.baseIndexLocked()
 		if rf.lastApplied < base {
 			rf.lastApplied = base
@@ -1218,6 +1425,9 @@ func (rf *Raft) applier() {
 				CommandTerm:  entry.Term,
 			})
 		}
+		if len(msgs) > 0 {
+			rf.readCond.Broadcast()
+		}
 		rf.mu.Unlock()
 
 		for _, msg := range msgs {
@@ -1228,10 +1438,6 @@ func (rf *Raft) applier() {
 		}
 	}
 }
-
-// ============================================================================
-// KV State Machine & Verification Cluster Harness
-// ============================================================================
 
 type AppliedRecord struct {
 	Index   int
@@ -1542,6 +1748,30 @@ func (c *TestCluster) WaitForAllConverged(group []int, targetIndex int, timeout 
 	return fmt.Errorf("timed out waiting for group %v to converge to index %d", group, targetIndex)
 }
 
+// LinearizableGet performs a Raft ReadIndex barrier on nodeID and reads key once applied.
+func (c *TestCluster) LinearizableGet(nodeID int, key string, timeout time.Duration) (string, bool, int, error) {
+	nh := c.nodes[nodeID]
+	if nh.rf == nil || nh.rf.Killed() {
+		return "", false, 0, fmt.Errorf("node %d is unavailable", nodeID)
+	}
+	deadline := time.Now().Add(timeout)
+	readIdx, ok := nh.rf.ReadIndex(timeout)
+	if !ok {
+		return "", false, 0, fmt.Errorf("node %d rejected ReadIndex (not leader or lost quorum)", nodeID)
+	}
+	for time.Now().Before(deadline) {
+		nh.mu.Lock()
+		if nh.lastAppliedIdx >= readIdx {
+			val, exists := nh.kv[key]
+			nh.mu.Unlock()
+			return val, exists, readIdx, nil
+		}
+		nh.mu.Unlock()
+		time.Sleep(2 * time.Millisecond)
+	}
+	return "", false, readIdx, fmt.Errorf("timed out waiting for node %d state machine to reach readIdx %d", nodeID, readIdx)
+}
+
 // VerifySafetyInvariants checks:
 //  1. Election Safety: at most one leader elected per term across entire run.
 //  2. State Machine Safety: no two nodes ever applied different commands at the same index.
@@ -1662,10 +1892,6 @@ func (c *TestCluster) VerifySafetyInvariants(group []int) error {
 
 	return nil
 }
-
-// ============================================================================
-// Verification & Linearizability Test Suite
-// ============================================================================
 
 type TestResult struct {
 	Name     string
@@ -1905,7 +2131,7 @@ func runTest4UnreliableNetwork() TestResult {
 	}
 
 	st := c.net.Stats()
-	totalSent := st.RequestVoteSent + st.AppendEntriesSent + st.InstallSnapshotSent
+	totalSent := st.PreVoteSent + st.RequestVoteSent + st.AppendEntriesSent + st.InstallSnapshotSent
 	return TestResult{
 		Name:     "4. Unreliable Network (20% Drop + Jitter)",
 		Passed:   true,
@@ -2081,9 +2307,142 @@ func runTest6SafetyInvariantsChurnStress() TestResult {
 	}
 }
 
+func runTest7PreVoteAndLinearizableReadIndex() TestResult {
+	const name = "7. Pre-Vote Non-Disruption & Linearizable ReadIndex"
+	start := time.Now()
+	all := []int{0, 1, 2, 3, 4}
+	c := NewTestCluster(5, 0, 7007)
+	defer c.Shutdown()
+
+	leader1, term1, err := c.WaitForLeader(all, 3*time.Second)
+	if err != nil {
+		return TestResult{Name: name, Duration: time.Since(start), Details: err.Error()}
+	}
+
+	for i := 1; i <= 5; i++ {
+		if _, err := c.SubmitAndWait(all, Command{Op: "PUT", Key: fmt.Sprintf("pv_%d", i), Value: "init"}, 5, 5*time.Second); err != nil {
+			return TestResult{Name: name, Duration: time.Since(start), Details: err.Error()}
+		}
+	}
+
+	// Part (a): isolate a follower across multiple election timeouts and confirm Pre-Vote
+	// keeps its term frozen and avoids disrupting the healthy leader on reconnect.
+	isolated := (leader1 + 1) % 5
+	active := make([]int, 0, 4)
+	for _, id := range all {
+		if id != isolated {
+			active = append(active, id)
+		}
+	}
+	origTerm, _ := c.nodes[isolated].rf.GetState()
+	c.net.DisconnectNode(isolated)
+
+	time.Sleep(700 * time.Millisecond)
+
+	latestIdx := 0
+	for i := 1; i <= 3; i++ {
+		idx, err := c.SubmitAndWait(active, Command{Op: "PUT", Key: fmt.Sprintf("live_%d", i), Value: "ok"}, 4, 5*time.Second)
+		if err != nil {
+			return TestResult{Name: name, Duration: time.Since(start), Details: err.Error()}
+		}
+		latestIdx = idx
+	}
+
+	isoTermBefore, isoLeaderBefore := c.nodes[isolated].rf.GetState()
+	if isoLeaderBefore || isoTermBefore != origTerm {
+		return TestResult{
+			Name:     name,
+			Duration: time.Since(start),
+			Details:  fmt.Sprintf("Pre-Vote failed: isolated follower %d term inflated from %d to %d (isLeader=%v)", isolated, origTerm, isoTermBefore, isoLeaderBefore),
+		}
+	}
+
+	c.net.ReconnectNode(isolated)
+	if err := c.WaitForAllConverged(all, latestIdx, 4*time.Second); err != nil {
+		return TestResult{Name: name, Duration: time.Since(start), Details: err.Error()}
+	}
+	time.Sleep(250 * time.Millisecond)
+
+	curTerm, stillLeader := c.nodes[leader1].rf.GetState()
+	if !stillLeader || curTerm != term1 {
+		return TestResult{
+			Name:     name,
+			Duration: time.Since(start),
+			Details:  fmt.Sprintf("reconnected follower %d disrupted leader %d: term %d -> %d (isLeader=%v)", isolated, leader1, term1, curTerm, stillLeader),
+		}
+	}
+
+	// Part (b): verify ReadIndex serves linearizable reads without appending log entries
+	// and rejects stale reads on a partitioned deposed leader.
+	if _, err := c.SubmitAndWait(all, Command{Op: "PUT", Key: "read_key", Value: "v1"}, 5, 5*time.Second); err != nil {
+		return TestResult{Name: name, Duration: time.Since(start), Details: err.Error()}
+	}
+
+	_, logBefore := c.nodes[leader1].rf.GetLogCopy()
+	val, exists, readIdx1, err := c.LinearizableGet(leader1, "read_key", 2*time.Second)
+	if err != nil || !exists || val != "v1" {
+		return TestResult{Name: name, Duration: time.Since(start), Details: fmt.Sprintf("leader ReadIndex failed: val=%q exists=%v err=%v", val, exists, err)}
+	}
+	_, logAfter := c.nodes[leader1].rf.GetLogCopy()
+	if len(logBefore) != len(logAfter) {
+		return TestResult{Name: name, Duration: time.Since(start), Details: fmt.Sprintf("ReadIndex appended log entries: len %d -> %d", len(logBefore), len(logAfter))}
+	}
+
+	// Partition leader1 into a 2-node minority; elect leader2 in the 3-node majority and overwrite read_key.
+	minority := []int{leader1, isolated}
+	majority := make([]int, 0, 3)
+	for _, id := range all {
+		if id != minority[0] && id != minority[1] {
+			majority = append(majority, id)
+		}
+	}
+	c.net.Partition(majority, minority)
+
+	leader2, term2, err := c.WaitForLeader(majority, 3*time.Second)
+	if err != nil {
+		return TestResult{Name: name, Duration: time.Since(start), Details: err.Error()}
+	}
+	writeIdx2, err := c.SubmitAndWait(majority, Command{Op: "PUT", Key: "read_key", Value: "v2"}, 3, 5*time.Second)
+	if err != nil {
+		return TestResult{Name: name, Duration: time.Since(start), Details: err.Error()}
+	}
+
+	// Partitioned leader1 must reject ReadIndex instead of serving stale "v1".
+	if staleVal, _, _, staleErr := c.LinearizableGet(leader1, "read_key", 500*time.Millisecond); staleErr == nil {
+		return TestResult{Name: name, Duration: time.Since(start), Details: fmt.Sprintf("deposed leader %d served stale ReadIndex value %q", leader1, staleVal)}
+	}
+
+	// Majority leader2 must serve linearizable "v2" without appending a log entry.
+	_, log2Before := c.nodes[leader2].rf.GetLogCopy()
+	val2, exists2, readIdx2, err := c.LinearizableGet(leader2, "read_key", 2*time.Second)
+	if err != nil || !exists2 || val2 != "v2" {
+		return TestResult{Name: name, Duration: time.Since(start), Details: fmt.Sprintf("majority leader %d ReadIndex failed: val=%q exists=%v err=%v", leader2, val2, exists2, err)}
+	}
+	_, log2After := c.nodes[leader2].rf.GetLogCopy()
+	if len(log2Before) != len(log2After) {
+		return TestResult{Name: name, Duration: time.Since(start), Details: fmt.Sprintf("majority ReadIndex appended log entries: len %d -> %d", len(log2Before), len(log2After))}
+	}
+
+	c.net.HealAll()
+	if err := c.WaitForAllConverged(all, writeIdx2, 4*time.Second); err != nil {
+		return TestResult{Name: name, Duration: time.Since(start), Details: err.Error()}
+	}
+	if err := c.VerifySafetyInvariants(all); err != nil {
+		return TestResult{Name: name, Duration: time.Since(start), Details: err.Error()}
+	}
+
+	st := c.net.Stats()
+	return TestResult{
+		Name:     name,
+		Passed:   true,
+		Duration: time.Since(start),
+		Details:  fmt.Sprintf("Pre-Vote kept isolated node %d at term %d (0 disruption, %d PreVote RPCs); ReadIndex served v1@idx=%d & v2@idx=%d (0 log appends) on leader %d (term %d) and rejected stale read on deposed leader %d", isolated, origTerm, st.PreVoteSent, readIdx1, readIdx2, leader2, term2, leader1),
+	}
+}
+
 func main() {
 	fmt.Println("==============================================================================")
-	fmt.Println("  Raft Distributed Consensus Engine (Go stdlib) — Verification & Safety Suite")
+	fmt.Println("  Raft Distributed Consensus Engine (Go stdlib) - Verification & Safety Suite")
 	fmt.Println("==============================================================================")
 
 	tests := []func() TestResult{
@@ -2093,6 +2452,7 @@ func main() {
 		runTest4UnreliableNetwork,
 		runTest5LogCompactionAndInstallSnapshot,
 		runTest6SafetyInvariantsChurnStress,
+		runTest7PreVoteAndLinearizableReadIndex,
 	}
 
 	suiteStart := time.Now()
